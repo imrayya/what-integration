@@ -63,7 +63,9 @@ async def async_setup_entry(hass, entry, async_add_entities):
             row = coordinator.readings.get(identifier)
             if row is None or identifier in APP_SENSORS:
                 continue
-            if identifier not in known and row["kind"] != "binary":
+            # Image readings are served by the dedicated album-art image
+            # entity; a Base64 blob must never become a sensor state.
+            if identifier not in known and row["kind"] not in ("binary", "image"):
                 known.add(identifier)
                 entities.append(HardwareSensor(coordinator, identifier, row))
         if entities:

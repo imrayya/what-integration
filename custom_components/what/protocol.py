@@ -1,6 +1,7 @@
 """Parse and validate frames from the PC before any of it reaches entities."""
 from __future__ import annotations
 
+import base64
 import math
 import json
 from datetime import datetime
@@ -15,8 +16,27 @@ from .custom_protocol import validate_custom
 
 MAX_MESSAGE = 8 * 1024 * 1024
 MAX_SENSORS = 10000
+# Base64 album art is the one reading value that may grow far beyond the
+# 255-character text cap; the PC downscales and re-encodes to stay under
+# 96 KiB. This cap keeps headroom over the producer's: the two constants
+# live in separate repos released independently, and a validator that is
+# exactly as strict as the producer turns any future producer bump into a
+# whole-frame rejection. Invalid image rows are dropped, never fatal (see
+# _valid_image_value).
+MAX_IMAGE_BASE64 = 128 * 1024
 SOURCES = ("hwinfo", "windows", "icue", "nvidia", "coretemp", "beacn", "custom")
-KINDS = ("number", "text", "binary", "timestamp")
+KINDS = ("number", "text", "binary", "timestamp", "image")
+
+
+def _valid_image_value(value):
+    """True when an image reading's value is a decodable Base64 string within the cap."""
+    if not isinstance(value, str) or not value or len(value) > MAX_IMAGE_BASE64:
+        return False
+    try:
+        base64.b64decode(value, validate=True)
+    except (ValueError, TypeError):
+        return False
+    return True
 
 
 class ProtocolError(Exception):
@@ -309,8 +329,12 @@ def validate_message(data: Any, kind: str, device_id: str | None = None) -> dict
         if not isinstance(values, dict) or len(values) > 32:
             raise ProtocolError("Invalid control state")
         values = controls["values"] = {
+            # win_media_album_art is sensor metadata, not a control: its Base64
+            # value would exceed the 512-character cap below and invalidate the
+            # whole frame. The PC excludes the same id in controlState()
+            # (ControllerCommands.cpp, isMediaControlId) — keep both in sync.
             key: value for key, value in values.items()
-            if isinstance(key, str) and len(key) <= 64
+            if isinstance(key, str) and len(key) <= 64 and key != "win_media_album_art"
             and (key.startswith("win_media_") or key in {"win_audio_volume", "win_audio_muted"})
         }
         for key, value in values.items():
@@ -386,12 +410,16 @@ def validate_message(data: Any, kind: str, device_id: str | None = None) -> dict
     if not isinstance(rows, list) or len(rows) > MAX_SENSORS:
         raise ProtocolError("Invalid sensor list")
     # Readings from a source, kind or state class this version doesn't know are
-    # skipped instead of rejecting the whole frame.
+    # skipped instead of rejecting the whole frame. An available image row with
+    # an invalid or oversized value is dropped the same way: album art is a
+    # cosmetic reading and must never take every sensor on the PC down with it.
     rows = data["sensors"] = [
         row for row in rows
         if not isinstance(row, dict) or (
             row.get("source") in SOURCES and row.get("kind") in KINDS
-            and row.get("state_class", "") in ("", "measurement", "total_increasing"))
+            and row.get("state_class", "") in ("", "measurement", "total_increasing")
+            and not (row.get("kind") == "image" and row.get("available")
+                     and not _valid_image_value(row.get("value"))))
     ]
     seen = set()
     for row in rows:
